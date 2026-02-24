@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""
+Gentleman — your steadfast companion in the perilous art of professional correspondence.
+
+A CLI agent that transforms your raw, unfiltered thoughts into eloquent,
+dignified, and devastatingly polite professional responses.
+"""
+
+import sys
+import readline
+from pathlib import Path
+
+# CLI pretty-print: ANSI colors and separators for human vs AI messages
+_USE_COLOR = hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
+_RESET = "\033[0m" if _USE_COLOR else ""
+_DIM = "\033[2m" if _USE_COLOR else ""
+_AI_COLOR = "\033[32m" if _USE_COLOR else ""     # green
+_MSG_SEP = "  ─────────────────────────────────────────────────────────────"
+
+try:
+    from core import (
+        CONTEXT_DIR,
+        SYSTEM_PROMPT,
+        get_api_key,
+        get_model,
+        build_openai_client,
+        load_memory,
+        save_memory,
+        build_memory_context,
+        save_api_key,
+    )
+except ImportError:
+    print("Cannot import core.py — make sure it's in the same directory.")
+    sys.exit(1)
+
+HISTORY_FILE = CONTEXT_DIR / "readline_history"
+
+
+def load_readline_history():
+    CONTEXT_DIR.mkdir(parents=True, exist_ok=True)
+    if HISTORY_FILE.exists():
+        readline.read_history_file(str(HISTORY_FILE))
+
+
+def save_readline_history():
+    try:
+        readline.write_history_file(str(HISTORY_FILE))
+    except IOError:
+        pass
+
+
+def setup_api_key():
+    print("\n  It appears you have not yet furnished your credentials.")
+    print("  An API key is required to summon the powers of language.\n")
+    print("  You may provide it in any of these ways:\n")
+    print("    1. Set OPENAI_API_KEY environment variable")
+    print("    2. Set GENTLEMAN_API_KEY environment variable")
+    print("    3. Enter it now to store in ~/.gentleman/config.json\n")
+
+    key = input("  API key (or press Enter to exit): ").strip()
+    if not key:
+        print("\n  Very well. Until we meet again.")
+        sys.exit(0)
+
+    save_api_key(key)
+    print("\n  Splendid. Your credentials have been securely stored.")
+    return key
+
+
+def print_banner():
+    print()
+    print("  ╔══════════════════════════════════════════════════════════╗")
+    print("  ║                                                          ║")
+    print("  ║               THE  GENTLEMAN                             ║")
+    print("  ║                                                          ║")
+    print("  ║   Your faithful steward in the art of                    ║")
+    print("  ║   professional correspondence.                           ║")
+    print("  ║                                                          ║")
+    print("  ║   Speak your mind freely — I shall render it             ║")
+    print("  ║   fit for civilised discourse.                           ║")
+    print("  ║                                                          ║")
+    print("  ╚══════════════════════════════════════════════════════════╝")
+    print()
+    print("  Commands:  /help  /memory  /forget  /quit")
+    print()
+
+
+def print_help():
+    print()
+    print("  /help        — This very compendium of wisdom")
+    print("  /memory      — Review what I remember about your world")
+    print("  /forget      — Erase my memory entirely (a fresh start)")
+    print("  /save <note> — Commit a note about your workplace to memory")
+    print("  /quit        — Take your leave (also: /exit, Ctrl+D, Ctrl+C)")
+    print()
+    print("  Otherwise, simply type whatever you wish to say to a")
+    print("  colleague, and I shall craft something rather better.")
+    print()
+
+
+def print_memory(memory):
+    print()
+    if not memory.get("colleagues") and not memory.get("notes"):
+        print("  My memory is a blank slate. Share details about your")
+        print("  colleagues and workplace, and I shall remember them.")
+    else:
+        if memory.get("colleagues"):
+            print("  Known colleagues:")
+            for name, info in memory["colleagues"].items():
+                print(f"    {name}: {info}")
+        if memory.get("notes"):
+            print("\n  Workplace notes:")
+            for note in memory["notes"]:
+                print(f"    - {note}")
+    print()
+
+
+def stream_response(client, messages, model):
+    try:
+        stream = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            stream=True,
+            max_completion_tokens=2048,
+        )
+
+        print()
+        print(f"  {_AI_COLOR}The Gentleman{_RESET}")
+        full_response = []
+        at_line_start = True
+        for chunk in stream:
+            if chunk.choices and chunk.choices[0].delta.content:
+                token = chunk.choices[0].delta.content
+                for char in token:
+                    if char == "\n":
+                        print(char, end="", flush=True)
+                        at_line_start = True
+                    else:
+                        if at_line_start:
+                            print("    ", end="", flush=True)
+                            at_line_start = False
+                        print(char, end="", flush=True)
+                full_response.append(token)
+        print()
+        print(_MSG_SEP)
+        print()
+        return "".join(full_response)
+
+    except Exception as e:
+        error_msg = str(e)
+        if "api_key" in error_msg.lower() or "auth" in error_msg.lower():
+            print("\n  Your credentials appear to be invalid or expired.")
+            print("  Run the tool again to reconfigure.\n")
+        else:
+            print(f"\n  An unfortunate error has occurred: {error_msg}\n")
+        return None
+
+
+def main():
+    print_banner()
+
+    api_key = get_api_key()
+    if not api_key:
+        api_key = setup_api_key()
+
+    client, err = build_openai_client()
+    if err:
+        print(f"\n  {err}\n")
+        sys.exit(1)
+
+    model = get_model()
+    memory = load_memory()
+
+    load_readline_history()
+
+    memory_context = build_memory_context(memory)
+    system_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if memory_context:
+        system_messages.append({
+            "role": "system",
+            "content": f"Context from previous sessions:\n{memory_context}",
+        })
+
+    conversation = []
+
+    while True:
+        try:
+            user_input = input("  > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n\n  Farewell. May your emails be ever eloquent.\n")
+            save_readline_history()
+            break
+
+        if not user_input:
+            continue
+
+        if user_input.lower() in ("/quit", "/exit", "/q"):
+            print("\n  Farewell. May your emails be ever eloquent.\n")
+            save_readline_history()
+            break
+
+        if user_input.lower() == "/help":
+            print_help()
+            continue
+
+        if user_input.lower() == "/memory":
+            print_memory(memory)
+            continue
+
+        if user_input.lower() == "/forget":
+            memory = {"colleagues": {}, "notes": []}
+            save_memory(memory)
+            conversation.clear()
+            print("\n  Memory wiped clean. We begin anew.\n")
+            continue
+
+        if user_input.lower().startswith("/save "):
+            note = user_input[6:].strip()
+            if note:
+                memory.setdefault("notes", []).append(note)
+                save_memory(memory)
+                print("\n  Noted and committed to memory.\n")
+            else:
+                print("\n  There appears to be nothing to note.\n")
+            continue
+
+        conversation.append({"role": "user", "content": user_input})
+
+        messages = system_messages + conversation
+
+        response = stream_response(client, messages, model)
+
+        if response:
+            conversation.append({"role": "assistant", "content": response})
+
+            if len(conversation) > 100:
+                conversation = conversation[-80:]
+
+        save_readline_history()
+
+
+if __name__ == "__main__":
+    main()
